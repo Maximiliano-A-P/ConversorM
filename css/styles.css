@@ -105,6 +105,29 @@ button:hover:not(:disabled) { background: #163a47; }
 .contador { font-size: 1.7vh; }
 .estado { font-size: 1.6vh; color: #555; }
 
+/* Lista de .zip generados (zip1, zip2, ...): nombre a la izquierda, botón a la derecha */
+.lista-zips {
+  list-style: none;
+  margin: 2vh 0 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1vh;
+}
+.lista-zips:empty { display: none; }
+.zip-fila {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 2vw;
+  border: 1px solid #D4D6CF;
+  border-radius: 6px;
+  padding: 1vh 2vw;
+  font-size: 1.7vh;
+}
+.zip-detalle { color: #555; }
+.zip-fila .btn-zip { margin-top: 0; white-space: nowrap; }
+
 .opciones {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(22ch, 1fr));

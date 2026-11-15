@@ -1,8 +1,16 @@
+/* Tamaño de cada trozo que se manda a Python (cada trozo se codifica/decodifica por separado) */
+const TROZO_BYTES = 4 * 1024 * 1024;
+
 function blobABase64(blob) {
   return new Promise((resolve, reject) => {
     const lector = new FileReader();
-    lector.onloadend = () => resolve(lector.result.split(',')[1]);
-    lector.onerror = reject;
+    lector.onload = () => {
+      const r = lector.result;
+      const i = typeof r === 'string' ? r.indexOf(',') : -1;
+      if (i < 0) { reject(new Error('No se pudo leer un trozo del archivo')); return; }
+      resolve(r.slice(i + 1));
+    };
+    lector.onerror = () => reject(lector.error || new Error('Error leyendo el archivo'));
     lector.readAsDataURL(blob);
   });
 }
@@ -11,14 +19,33 @@ function blobABase64(blob) {
 let guardandoArchivo = false;
 
 async function descargarArchivo(nombre, urlOBlob) {
-  if (guardandoArchivo) return;
+  if (guardandoArchivo) return false;
   guardandoArchivo = true;
   try {
     if (window.pywebview && window.pywebview.api) {
-      const base64 = typeof urlOBlob === 'string' ? urlOBlob.split(',')[1] : await blobABase64(urlOBlob);
-      const resultado = await window.pywebview.api.guardar_archivo(nombre, base64);
-      if (resultado && !resultado.ok && resultado.motivo !== 'cancelado') {
-        alert('No se pudo guardar el archivo: ' + resultado.motivo);
+      const api = window.pywebview.api;
+      const blob = typeof urlOBlob === 'string' ? await (await fetch(urlOBlob)).blob() : urlOBlob;
+
+      const inicio = await api.iniciar_guardado(nombre);
+      if (!inicio || !inicio.ok) {
+        if (!inicio || inicio.motivo !== 'cancelado') {
+          alert('No se pudo guardar el archivo: ' + (inicio ? inicio.motivo : 'sin respuesta'));
+        }
+        return false;
+      }
+      try {
+        for (let pos = 0; pos < blob.size; pos += TROZO_BYTES) {
+          const base64 = await blobABase64(blob.slice(pos, pos + TROZO_BYTES));
+          const r = await api.escribir_trozo(inicio.id, base64);
+          if (!r || !r.ok) throw new Error(r && r.motivo ? r.motivo : 'falló la escritura');
+        }
+        const fin = await api.finalizar_guardado(inicio.id);
+        if (!fin || !fin.ok) throw new Error(fin && fin.motivo ? fin.motivo : 'no se pudo cerrar el archivo');
+        return true;
+      } catch (error) {
+        try { await api.cancelar_guardado(inicio.id); } catch (_) { /* ya cerrado */ }
+        alert('No se pudo guardar el archivo: ' + (error && error.message ? error.message : error));
+        return false;
       }
     } else {
       const url = typeof urlOBlob === 'string' ? urlOBlob : URL.createObjectURL(urlOBlob);
@@ -28,6 +55,7 @@ async function descargarArchivo(nombre, urlOBlob) {
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+      return true;
     }
   } finally {
     guardandoArchivo = false;
@@ -181,49 +209,59 @@ function crearTrabajador() {
   });
 }
 
-/* Convierte todas las imágenes a la vez repartidas entre varios workers.
-   Devuelve { blobs, errores } (indexados como `archivos`) o null si no se pudo iniciar ningún worker. */
-async function convertirEnParalelo(archivos, formato, op, alProgresar, maximoUsuario) {
+/* ---------- Reintentos, partes de 1 GB y pool de workers ---------- */
+const LIMITE_PARTE = 1024 * 1024 * 1024; // cada .zip termina al llegar a 1 GB
+const MAX_INTENTOS = 5;                  // intentos por imagen y por armado de .zip
+const esperar = (ms) => new Promise(r => setTimeout(r, ms));
+
+function formatoTamano(bytes) {
+  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(2) + ' GB';
+  return Math.max(1, Math.round(bytes / 1024 ** 2)) + ' MB';
+}
+
+/* Crea los workers del modo rápido. Cada uno vive en un "slot" para poder reemplazarlo si muere. */
+async function crearPool(totalArchivos, maximoUsuario) {
   const iniciados = await Promise.allSettled(
-    Array.from({ length: cantidadDeWorkers(archivos.length, maximoUsuario) }, () => crearTrabajador())
+    Array.from({ length: cantidadDeWorkers(totalArchivos, maximoUsuario) }, () => crearTrabajador())
   );
-  const pool = iniciados.filter(r => r.status === 'fulfilled').map(r => r.value);
+  const pool = iniciados.filter(r => r.status === 'fulfilled').map(r => ({ w: r.value }));
   if (pool.length === 0) {
     const rechazo = iniciados.find(r => r.status === 'rejected');
     throw new Error(rechazo && rechazo.reason && rechazo.reason.message ? rechazo.reason.message : 'no arrancó ningún worker');
   }
+  return pool;
+}
 
-  const blobs = new Array(archivos.length);
-  const errores = new Array(archivos.length);
-  let siguiente = 0;
-  let terminadas = 0;
+function cerrarPool(pool) {
+  pool.forEach(slot => slot.w.terminar());
+}
 
-  async function bucle(trabajador) {
-    while (!trabajador.muerto) {
-      const i = siguiente++; // síncrono: dos bucles nunca toman el mismo índice
-      if (i >= archivos.length) return;
-      try {
-        const pixeles = await decodificarAPixeles(archivos[i], formato);
-        blobs[i] = await trabajador.codificar(pixeles, formato, op);
-      } catch (error) {
-        errores[i] = error;
+/* Convierte UNA imagen reintentando hasta MAX_INTENTOS veces (nunca la omite en silencio):
+   - intentos 1-3: en el worker del slot (si murió, crea uno nuevo)
+   - intentos 4-5 (o sin workers): en la página
+   Si agota los intentos, lanza el último error y quien llama decide qué hacer. */
+async function convertirConReintentos(archivo, formato, op, slot, alReintentar) {
+  let ultimoError;
+  for (let intento = 1; intento <= MAX_INTENTOS; intento++) {
+    try {
+      if (slot && slot.w.muerto && intento <= 3) {
+        slot.w.terminar();
+        try { slot.w = await crearTrabajador(); } catch (_) { /* si no arranca, usa la página */ }
       }
-      terminadas++;
-      alProgresar(terminadas);
+      if (slot && !slot.w.muerto && intento <= 3) {
+        const pixeles = await decodificarAPixeles(archivo, formato);
+        return await slot.w.codificar(pixeles, formato, op);
+      }
+      return await convertirImagen(archivo, formato, op);
+    } catch (error) {
+      ultimoError = error;
+      if (intento < MAX_INTENTOS) {
+        alReintentar(archivo, intento + 1, error);
+        await esperar(400 * intento);
+      }
     }
   }
-
-  try {
-    await Promise.all(pool.map(bucle));
-  } finally {
-    pool.forEach(t => t.terminar());
-  }
-
-  // si todos los workers murieron, quedan imágenes sin tocar
-  for (let i = 0; i < archivos.length; i++) {
-    if (!blobs[i] && !errores[i]) errores[i] = new Error('no se procesó (falló el worker)');
-  }
-  return { blobs, errores };
+  throw ultimoError;
 }
 
 /* Lee todos los campos [data-opcion] de una tarjeta: números (acotados a min/max), casillas y listas */
@@ -295,8 +333,15 @@ function iniciarConversor(tarjeta) {
   const estado = tarjeta.querySelector('.estado');
   const casillaLossless = tarjeta.querySelector('[data-opcion="lossless"]');
 
+  const lista = tarjeta.querySelector('.lista-zips');
+  const btnReintentar = tarjeta.querySelector('.btn-reintentar');
+
   let archivos = [];
   let ocupado = false;
+  let partes = [];              // un .zip (hasta 1 GB) por elemento
+  let fallidas = [];            // archivos que siguen fallando tras todos los reintentos
+  let usadosGlobal = new Set(); // nombres ya usados: únicos entre TODOS los zips
+  let opcionesUsadas = null;
 
   // formato propio de la tarjeta (el que se bloquea): se reconoce por extensión
   const acceptBase = input.getAttribute('accept');
@@ -351,87 +396,203 @@ function iniciarConversor(tarjeta) {
     estado.textContent = omitidas > 0 ? `Se omitieron ${omitidas} imagen(es) del mismo formato (bloqueado).` : '';
   });
 
-  btn.addEventListener('click', async () => {
-    if (ocupado || archivos.length === 0) return;
+  /* ----- lista de zips (zip1, zip2, ...) ----- */
+  function limpiarLista() {
+    lista.replaceChildren();
+    partes = [];
+    fallidas = [];
+    usadosGlobal = new Set();
+    btnReintentar.hidden = true;
+  }
+
+  function describirParte(parte, extra = '') {
+    const marca = parte.descargado ? ' · descargado ✓' : '';
+    parte.detalle.textContent = ` — ${parte.cantidad} imágenes, ${formatoTamano(parte.bytes)}${marca}${extra}`;
+  }
+
+  function crearParte() {
+    const numero = partes.length + 1;
+    const fila = document.createElement('li');
+    fila.className = 'zip-fila';
+    const textos = document.createElement('div');
+    const nombre = document.createElement('strong');
+    nombre.textContent = `zip${numero}`;
+    const detalle = document.createElement('span');
+    detalle.className = 'zip-detalle';
+    const boton = document.createElement('button');
+    boton.className = 'btn-zip';
+    boton.textContent = 'Descargar';
+    boton.disabled = true; // se habilita recién cuando el .zip está armado
+    textos.append(nombre, detalle);
+    fila.append(textos, boton);
+    lista.appendChild(fila);
+
+    // cada parte tiene su propio JSZip: no se comparte nada mutable entre partes
+    const parte = {
+      nombreArchivo: `imagenes_${formato}_zip${numero}.zip`,
+      zip: new JSZip(), blob: null, bytes: 0, cantidad: 0, descargado: false, detalle, boton
+    };
+    boton.addEventListener('click', async () => {
+      boton.disabled = true;
+      try {
+        if (!parte.blob) { await cerrarParte(parte); return; } // reintento de un armado fallido
+        const guardado = await descargarArchivo(parte.nombreArchivo, parte.blob);
+        if (guardado) { parte.descargado = true; describirParte(parte); }
+      } finally {
+        if (parte.blob || parte.zip) boton.disabled = false;
+      }
+    });
+    partes.push(parte);
+    describirParte(parte, ' (en curso)');
+    return parte;
+  }
+
+  /* Arma el .zip de una parte. Reintenta; si agota los intentos deja el botón en "Reintentar armado"
+     y conserva las imágenes de esa parte en memoria (no se pierde nada). */
+  async function cerrarParte(parte) {
+    parte.boton.disabled = true;
+    for (let intento = 1; intento <= MAX_INTENTOS; intento++) {
+      try {
+        describirParte(parte, intento > 1
+          ? ` · armando el .zip (intento ${intento} de ${MAX_INTENTOS})...`
+          : ' · armando el .zip...');
+        parte.blob = await parte.zip.generateAsync({ type: 'blob' });
+        parte.zip = null; // libera las imágenes sueltas de esta parte
+        parte.bytes = parte.blob.size;
+        parte.boton.textContent = 'Descargar';
+        parte.boton.disabled = false;
+        describirParte(parte);
+        return true;
+      } catch (error) {
+        console.error('Error armando el .zip (intento ' + intento + '):', error);
+        if (intento < MAX_INTENTOS) await esperar(1000 * intento);
+      }
+    }
+    parte.boton.textContent = 'Reintentar armado';
+    parte.boton.disabled = false;
+    describirParte(parte, ' · no se pudo armar el .zip');
+    return false;
+  }
+
+  /* ----- conversión: sin límite de cantidad ni de peso, en partes de 1 GB ----- */
+  async function convertirYEmpaquetar(aConvertir, opciones, modoRapido, maximoWorkers) {
+    const total = aConvertir.length;
+    const fallidos = [];
+    let convertidas = 0;
+    let hechas = 0;
+    let aviso = '';
+    let pool = null;
+
+    if (modoRapido) {
+      estado.textContent = 'Iniciando modo rápido...';
+      try {
+        pool = await crearPool(total, maximoWorkers);
+      } catch (error) {
+        console.warn('Modo rápido no disponible:', error);
+        aviso = `[Modo rápido no disponible: ${error.message}] `;
+      }
+    }
+
+    const avisarReintento = (archivo, intento) => {
+      estado.textContent = `${aviso}Reintentando "${archivo.name}" (intento ${intento} de ${MAX_INTENTOS})...`;
+    };
+
+    async function intentar(archivo, slot) {
+      let resultado;
+      try {
+        resultado = { blob: await convertirConReintentos(archivo, formato, opciones, slot, avisarReintento) };
+      } catch (error) {
+        console.error('Error procesando:', archivo.name, error);
+        resultado = { error };
+      }
+      hechas++;
+      estado.textContent = `${aviso}Convirtiendo ${hechas} de ${total}... (zips: ${partes.length})`;
+      return resultado;
+    }
+
+    // convierte un lote: en paralelo si hay workers, de a una si no
+    async function convertirLote(lote) {
+      const resultados = new Array(lote.length);
+      if (!pool) {
+        for (let k = 0; k < lote.length; k++) {
+          resultados[k] = await intentar(lote[k], null);
+          await esperar(0); // deja respirar a la interfaz
+        }
+        return resultados;
+      }
+      let siguiente = 0;
+      async function bucle(slot) {
+        while (true) {
+          const k = siguiente++; // síncrono: dos bucles nunca toman el mismo índice
+          if (k >= lote.length) return;
+          resultados[k] = await intentar(lote[k], slot);
+        }
+      }
+      await Promise.all(pool.map(bucle));
+      return resultados;
+    }
+
+    const tamanoLote = pool ? pool.length * 4 : 1;
+    let parte = null;
+    try {
+      for (let desde = 0; desde < total; desde += tamanoLote) {
+        const lote = aConvertir.slice(desde, desde + tamanoLote);
+        const resultados = await convertirLote(lote);
+
+        // se empaqueta en el orden original
+        for (let k = 0; k < lote.length; k++) {
+          const r = resultados[k];
+          if (!r.blob) { fallidos.push({ archivo: lote[k], error: r.error }); continue; }
+
+          // si esta imagen haría pasar la parte de 1 GB, se cierra y empieza otra
+          if (parte && parte.cantidad > 0 && parte.bytes + r.blob.size > LIMITE_PARTE) {
+            await cerrarParte(parte);
+            parte = null;
+          }
+          if (!parte) parte = crearParte();
+          const nuevoNombre = lote[k].name.replace(/\.[^.]+$/, '') + '.' + formato;
+          parte.zip.file(nombreUnico(nuevoNombre, usadosGlobal), r.blob);
+          parte.bytes += r.blob.size;
+          parte.cantidad++;
+          convertidas++;
+          describirParte(parte, ' (en curso)');
+        }
+      }
+      if (parte && parte.cantidad > 0) await cerrarParte(parte);
+    } finally {
+      if (pool) cerrarPool(pool);
+    }
+    return { fallidos, convertidas, aviso };
+  }
+
+  async function correr(aConvertir, opciones) {
     ocupado = true;
     conversionesActivas++;
     chkBloquear.disabled = true;
     chkRapido.disabled = true;
     sincronizarMaxWorkers();
-
-    // las opciones se leen ACÁ, así siempre se usan los valores actuales
-    const opciones = leerOpciones(tarjeta);
     btn.disabled = true;
+    btnReintentar.disabled = true;
     input.disabled = true;
     bloquearCampos(true);
 
     try {
-      const zip = new JSZip();
-      const usados = new Set();
-      const fallidos = [];
-      let convertidas = 0;
-
       // se decide ACÁ (y se lee una sola vez): rápido solo con más de 1 imagen
-      const modoRapido = chkRapido.checked && archivos.length > 1 && typeof Worker !== 'undefined';
-      const maximoWorkers = leerMaximoWorkers(); // se lee una sola vez, igual que modoRapido
-      let resultadoRapido = null;
-      let avisoFallo = '';
+      const modoRapido = chkRapido.checked && aConvertir.length > 1 && typeof Worker !== 'undefined';
+      const maximoWorkers = leerMaximoWorkers();
+      const { fallidos, convertidas, aviso } = await convertirYEmpaquetar(aConvertir, opciones, modoRapido, maximoWorkers);
 
-      if (modoRapido) {
-        estado.textContent = 'Iniciando modo rápido...';
-        try {
-          resultadoRapido = await convertirEnParalelo(archivos, formato, opciones, (hechas) => {
-            estado.textContent = `Modo rápido: ${hechas} de ${archivos.length} convertidas...`;
-          }, maximoWorkers);
-        } catch (error) {
-          console.warn('Modo rápido no disponible:', error);
-          avisoFallo = `[Modo rápido no disponible: ${error.message}] `;
-        }
-      }
+      fallidas = fallidos.map(f => f.archivo);
+      btnReintentar.hidden = fallidas.length === 0;
 
-      if (resultadoRapido) {
-        // los nombres se asignan en el orden original, igual que en el modo normal
-        for (let i = 0; i < archivos.length; i++) {
-          const archivo = archivos[i];
-          if (resultadoRapido.blobs[i]) {
-            const nuevoNombre = archivo.name.replace(/\.[^.]+$/, '') + '.' + formato;
-            zip.file(nombreUnico(nuevoNombre, usados), resultadoRapido.blobs[i]);
-            convertidas++;
-          } else {
-            const error = resultadoRapido.errores[i];
-            console.error('Error procesando:', archivo.name, error);
-            fallidos.push(`${archivo.name} (${error && error.message ? error.message : error})`);
-          }
-        }
-      } else {
-        for (let i = 0; i < archivos.length; i++) {
-          const archivo = archivos[i];
-          estado.textContent = `${avisoFallo}Convirtiendo ${i + 1} de ${archivos.length}...`;
-          try {
-            const blob = await convertirImagen(archivo, formato, opciones);
-            const nuevoNombre = archivo.name.replace(/\.[^.]+$/, '') + '.' + formato;
-            zip.file(nombreUnico(nuevoNombre, usados), blob);
-            convertidas++;
-          } catch (error) {
-            console.error('Error procesando:', archivo.name, error);
-            fallidos.push(`${archivo.name} (${error && error.message ? error.message : error})`);
-          }
-          // deja respirar a la interfaz entre imagen e imagen
-          await new Promise(r => setTimeout(r, 0));
-        }
+      let mensaje = `${aviso}Listo: ${convertidas} imagen(es) en ${partes.length} zip(s).`;
+      const sinArmar = partes.filter(p => !p.blob).length;
+      if (sinArmar > 0) mensaje += ` ${sinArmar} zip(s) no se pudieron armar: usá "Reintentar armado".`;
+      if (fallidas.length > 0) {
+        const nombres = fallidas.slice(0, 10).map(a => a.name).join(', ') + (fallidas.length > 10 ? '…' : '');
+        mensaje += ` ${fallidas.length} imagen(es) fallaron tras ${MAX_INTENTOS} intentos: ${nombres}.`;
       }
-
-      if (convertidas > 0) {
-        estado.textContent = 'Armando el .zip...';
-        const contenidoZip = await zip.generateAsync({ type: 'blob' });
-        await descargarArchivo(`imagenes_${formato}.zip`, contenidoZip);
-      }
-
-      if (fallidos.length > 0) {
-        estado.textContent = `Terminado, pero no se pudieron convertir: ${fallidos.join(', ')}`;
-      } else {
-        estado.textContent = avisoFallo ? `Listo. ${avisoFallo}` : 'Listo.';
-      }
+      estado.textContent = mensaje;
     } catch (error) {
       console.error('Error en la conversión:', error);
       estado.textContent = 'Ocurrió un error durante la conversión.';
@@ -444,7 +605,26 @@ function iniciarConversor(tarjeta) {
       input.disabled = false;
       bloquearCampos(false);
       btn.disabled = archivos.length === 0;
+      btnReintentar.disabled = false;
     }
+  }
+
+  btn.addEventListener('click', async () => {
+    if (ocupado || archivos.length === 0) return;
+    if (partes.some(p => !p.descargado) &&
+        !confirm('Hay zips de la conversión anterior que no descargaste. Si convertís de nuevo se descartan. ¿Seguir?')) {
+      return;
+    }
+    limpiarLista();
+    // las opciones se leen ACÁ, así siempre se usan los valores actuales
+    opcionesUsadas = leerOpciones(tarjeta);
+    await correr(archivos, opcionesUsadas);
+  });
+
+  // reintenta SOLO las imágenes que fallaron y las agrega como zips nuevos al final de la lista
+  btnReintentar.addEventListener('click', async () => {
+    if (ocupado || fallidas.length === 0) return;
+    await correr(fallidas.slice(), opcionesUsadas);
   });
 }
 
