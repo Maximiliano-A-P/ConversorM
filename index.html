@@ -229,6 +229,31 @@
       <dl id="resultado_analisis" class="analisis"></dl>
     </div>
   </section>
+
+  <!-- ========== Reducir tamaño ========== -->
+  <section class="tarjeta">
+    <div class="tarjeta-cabecera">
+      <h2>Reducir tamaño</h2>
+      <p>Subí varias imágenes, elegí la calidad máxima y las que la superen se reducen manteniendo formato y ajustes. Las demás quedan igual. Formatos: JPG, PNG, WebP</p>
+    </div>
+    <div class="tarjeta-cuerpo">
+      <label class="boton-archivo">Elegir imágenes
+        <input id="input_reducir" type="file" accept="image/*,.jfif,.avif,.ico" multiple hidden disabled>
+      </label>
+      <p id="contador_reducir" class="contador">Imágenes seleccionadas: 0</p>
+
+      <div id="zona_calidades_reducir" hidden>
+        <div class="grupo-etiqueta">Calidad máxima (lado más largo de la imagen, en píxeles)</div>
+        <div id="calidades_reducir" class="calidades"></div>
+        <p id="resumen_reducir" class="ayuda"></p>
+      </div>
+
+      <button id="btn_reducir" type="button" class="btn-convertir" disabled>Reducir</button>
+      <ul id="lista_reducir" class="lista-zips"></ul>
+      <p id="estado_reducir" class="estado"></p>
+      <button id="btn_reintentar_reducir" type="button" class="btn-reintentar" hidden>Reintentar las fallidas</button>
+    </div>
+  </section>
 </main>
 
 <canvas id="lienzo_video" hidden></canvas>
@@ -241,5 +266,6 @@
 <script src="js/analisis.js"></script>
 <script src="js/gif.js"></script>
 <script src="js/fn.js"></script>
+<script src="js/reducir.js"></script>
 </body>
 </html>

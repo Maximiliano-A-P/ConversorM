@@ -330,3 +330,21 @@ button:hover:not(:disabled) { background: #163a47; }
 
 .analisis dt { font-weight: bold; color: #1F4B5C; font-size: 1.7vh; }
 .analisis dd { margin: 0; font-size: 1.7vh; word-break: break-word; }
+
+/* ---------- Tarjeta de reducir tamaño: calidades ---------- */
+.grupo-etiqueta { font-size: 1.6vh; color: #555; margin: 2vh 0 0.8vh; }
+
+.calidades { display: flex; flex-wrap: wrap; gap: 1vh 1vw; }
+.calidades label { position: relative; }
+.calidades input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.calidades span {
+  display: block;
+  padding: 0.8vh 1.4vw;
+  border: 1px solid #D4D6CF;
+  border-radius: 999px;
+  font-size: 1.6vh;
+}
+.calidades input:checked + span { background: #1F4B5C; color: #fff; border-color: #1F4B5C; }
+.calidades input:focus-visible + span { outline: 3px solid #E3A438; outline-offset: 2px; }
+.calidades input:disabled { cursor: not-allowed; }
+.calidades input:disabled + span { opacity: 0.5; }

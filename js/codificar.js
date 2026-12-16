@@ -3,7 +3,10 @@
    No toca el DOM ni guarda estado: solo recibe píxeles y devuelve un Blob. */
 async function codificarPixeles(pixeles, formato, op) {
   if (formato === 'png') {
-    return codificarPNG(pixeles, { nivel: op.nivel, filtro: op.filtro, entrelazado: op.entrelazado });
+    const opcionesPng = { nivel: op.nivel, filtro: op.filtro, entrelazado: op.entrelazado };
+    // op.png: tipo de color y bits por canal de la imagen original (lo usa "Reducir tamaño")
+    if (op.png) return codificarPNGDesdePixeles(pixeles, op.png, opcionesPng);
+    return codificarPNG(pixeles, opcionesPng);
   }
 
   if (formato === 'jpg') {
@@ -14,7 +17,8 @@ async function codificarPixeles(pixeles, formato, op) {
       optimize_coding: op.optimize,
       auto_subsample: false,
       chroma_subsample: op.subsampling === '444' ? 1 : 2,
-      quant_table: 0
+      quant_table: 0,
+      ...(op.gris ? { color_space: 1 } : {}) // JPG en escala de grises real (1 componente)
     });
     return new Blob([datos], { type: 'image/jpeg' });
   }

@@ -28,8 +28,34 @@
   /* =====================================================================
      JPEG
      ===================================================================== */
-  const SUMA_LUMINANCIA_ESTANDAR = 3578;   // tabla estándar de luminancia (calidad 50)
-  const SUMA_CROMINANCIA_ESTANDAR = 5406;  // tabla estándar de crominancia (calidad 50)
+  // Tablas de cuantización estándar (Anexo K del estándar JPEG, equivalen a calidad 50), en orden natural
+  const TABLA_LUMINANCIA_ESTANDAR = [
+    16, 11, 10, 16, 24, 40, 51, 61,
+    12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77,
+    24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103, 99
+  ];
+  const TABLA_CROMINANCIA_ESTANDAR = [
+    17, 18, 24, 47, 99, 99, 99, 99,
+    18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99,
+    47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99
+  ];
+  // en el archivo las tablas se guardan en zigzag
+  const ZIGZAG = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+  ];
 
   const HUFFMAN_ESTANDAR = {
     '0:0': [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
@@ -38,13 +64,25 @@
     '1:1': [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]
   };
 
-  function estimarCalidadJPEG(tabla, sumaEstandar) {
-    if (!tabla) return null;
+  /* Busca la calidad 1-100 cuya tabla de libjpeg (la estándar escalada) se parece más a la del archivo.
+     Con tablas generadas por libjpeg/mozjpeg coincide exacta; con otras (cámaras, Photoshop) da la más cercana. */
+  function estimarCalidadJPEG(tabla, estandar) {
+    if (!tabla || tabla.length !== 64) return null;
     if (tabla.every(v => v === 1)) return 100;
-    const suma = tabla.reduce((a, v) => a + v, 0);
-    const escala = suma * 100 / sumaEstandar;
-    const calidad = escala <= 100 ? (200 - escala) / 2 : 5000 / escala;
-    return Math.max(1, Math.min(100, Math.round(calidad)));
+    const base = ZIGZAG.map(i => estandar[i]);
+    let mejorQ = 1;
+    let mejorDif = Infinity;
+    for (let q = 1; q <= 100; q++) {
+      const escala = q < 50 ? Math.floor(5000 / q) : 200 - q * 2; // división entera, como en libjpeg
+      let dif = 0;
+      for (let k = 0; k < 64 && dif < mejorDif; k++) {
+        const t = Math.max(1, Math.min(255, Math.floor((base[k] * escala + 50) / 100)));
+        dif += Math.abs(t - tabla[k]);
+      }
+      if (dif < mejorDif) { mejorDif = dif; mejorQ = q; }
+      if (dif === 0) break;
+    }
+    return mejorQ;
   }
 
   function nombreSubmuestreo(h, v) {
@@ -149,8 +187,8 @@
     }
 
     if (!sinPerdida) {
-      const qL = estimarCalidadJPEG(tablasQ[0], SUMA_LUMINANCIA_ESTANDAR);
-      const qC = estimarCalidadJPEG(tablasQ[1], SUMA_CROMINANCIA_ESTANDAR);
+      const qL = estimarCalidadJPEG(tablasQ[0], TABLA_LUMINANCIA_ESTANDAR);
+      const qC = estimarCalidadJPEG(tablasQ[1], TABLA_CROMINANCIA_ESTANDAR);
       if (qL !== null) valores.quality = qL;
       if (qL !== null) filas.push(['Calidad estimada (quality)', `≈ ${qL} / 100 (luminancia, asumiendo tablas estándar de libjpeg)`]);
       if (qC !== null && sof.componentes >= 3) filas.push(['Calidad estimada del color', `≈ ${qC} / 100 (crominancia)`]);

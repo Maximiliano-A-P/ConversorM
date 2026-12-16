@@ -9,10 +9,11 @@ js\fn.js
 js\gif.js
 js\gif.worker.js
 js\png.js
+js\reducir.js
 js\worker_conv.js
 .gitignore
 app.py
 index.html
 
 copilado con 
-pyinstaller --onedir --windowed -y --clean --name ConversorM --add-data "index.html;." --add-data "css;css" --add-data "js;js" app.py
+pyinstaller --onedir --windowed -y --clean --name ConversorM --icon "ConversorM.ico" --add-data "index.html;." --add-data "css;css" --add-data "js;js" app.py
