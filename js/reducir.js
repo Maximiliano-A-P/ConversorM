@@ -9,29 +9,10 @@
 (function () {
   const FORMATO_POR_ID = { jpeg: 'jpg', png: 'png', webp: 'webp' };
 
-  // Resoluciones comunes expresadas como ANCHO real en píxeles.
-  // No se usan etiquetas ambiguas como "1K".
+  // Todos los destinos son anchos reales en píxeles. La interfaz muestra solo este número.
   const ANCHOS_COMUNES = [
-    [7680, '8K UHD'],
-    [5120, '5K'],
-    [4096, '4K DCI'],
-    [3840, '4K UHD'],
-    [2560, 'QHD'],
-    [2048, '2K DCI'],
-    [1920, 'Full HD'],
-    [1600, 'HD+'],
-    [1440, '1440 px'],
-    [1366, '1366 px'],
-    [1280, 'HD 720p'],
-    [1080, '1080 px de ancho'],
-    [1024, '1024 px'],
-    [854, '480p'],
-    [720, '720 px de ancho'],
-    [640, '360p'],
-    [480, '480 px de ancho'],
-    [426, '240p'],
-    [360, '360 px de ancho'],
-    [256, '256 px']
+    7680, 5120, 4096, 3840, 2560, 2048, 1920, 1600, 1440, 1366,
+    1280, 1080, 1024, 854, 720, 640, 480, 426, 360, 256
   ];
 
   const input = document.querySelector('#input_reducir');
@@ -44,7 +25,11 @@
   const lista = document.querySelector('#lista_reducir');
   const btnReintentar = document.querySelector('#btn_reintentar_reducir');
   const etiquetaCalidades = zonaCalidades.querySelector('.grupo-etiqueta');
-  if (etiquetaCalidades) etiquetaCalidades.textContent = 'Ancho máximo de imagen y anchos de destino (píxeles)';
+  if (etiquetaCalidades) etiquetaCalidades.textContent = 'Ancho de destino (píxeles)';
+  const descripcionTarjeta = zonaCalidades.closest('.tarjeta')?.querySelector('.tarjeta-cabecera p');
+  if (descripcionTarjeta) {
+    descripcionTarjeta.textContent = 'Subí varias imágenes y elegí el ancho máximo de salida. Las que lo superen se reducen proporcionalmente; las demás quedan iguales. Formatos: JPG, PNG y WebP.';
+  }
 
   let items = []; // { file, ancho, alto, formatoId, soportado, razon }
   let ocupado = false;
@@ -211,12 +196,9 @@
       : 'No se pudieron leer anchos de las imágenes. Se incluirán en el ZIP sin modificarlas.';
     cajaCalidades.appendChild(titulo);
 
-    const opciones = ANCHOS_COMUNES.filter(([px]) => px < max);
-    opciones.forEach(([px, nombre], i) => {
-      const aReducir = items.filter(it => it.ancho > px && it.soportado).length;
-      const sinModificar = items.length - aReducir;
-      const texto = `${nombre} · ${px} px de ancho · ${aReducir} se reducen · ${sinModificar} quedan iguales`;
-      cajaCalidades.appendChild(crearPastilla(px, texto, i === 0));
+    const opciones = ANCHOS_COMUNES.filter(px => px < max);
+    opciones.forEach((px, i) => {
+      cajaCalidades.appendChild(crearPastilla(px, `${px} px`, i === 0));
     });
 
     if (opciones.length === 0) {
@@ -231,15 +213,23 @@
 
   function actualizarResumen() {
     const px = anchoElegido();
-    const max = maximoAncho();
     const aReducir = px ? items.filter(it => it.soportado && it.ancho > px).length : 0;
-    const sinModificar = items.length - aReducir;
-    const sinFormato = items.filter(it => !it.soportado).length;
-    let texto = `Mayor ancho: ${max || 'desconocido'} px.`;
-    if (px) texto += ` Con el objetivo de ${px} px: se reducen ${aReducir} imágenes y ${sinModificar} se incluyen sin cambios.`;
-    if (sinFormato) texto += ` ${sinFormato} no se modifican porque su formato, profundidad o submuestreo no se puede reproducir con seguridad.`;
-    if (aReducir) texto += ' Se conservan los metadatos incrustados compatibles (EXIF, XMP, IPTC/comentarios y resolución, según el formato). Los perfiles de color personalizados se normalizan a sRGB para no adjuntar un perfil que ya no describa los píxeles.';
-    resumen.textContent = texto;
+    // Todo archivo que no se reduzca se incluye original en el ZIP, incluso los incompatibles.
+    const quedanIguales = items.length - aReducir;
+
+    resumen.replaceChildren();
+    if (px) {
+      const lineaReducidas = document.createElement('span');
+      lineaReducidas.textContent = `se reducen: ${aReducir}`;
+      lineaReducidas.style.display = 'block';
+
+      const lineaIguales = document.createElement('span');
+      lineaIguales.textContent = `quedan iguales: ${quedanIguales}`;
+      lineaIguales.style.display = 'block';
+
+      resumen.append(lineaReducidas, lineaIguales);
+    }
+
     btn.disabled = ocupado || items.length === 0 || !px;
   }
 
