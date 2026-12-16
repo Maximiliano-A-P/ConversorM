@@ -64,11 +64,12 @@
     '1:1': [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]
   };
 
-  /* Busca la calidad 1-100 cuya tabla de libjpeg (la estándar escalada) se parece más a la del archivo.
-     Con tablas generadas por libjpeg/mozjpeg coincide exacta; con otras (cámaras, Photoshop) da la más cercana. */
+  /* Busca la calidad estándar de libjpeg cuya tabla se parece más a la del archivo.
+     Si no hay coincidencia exacta, informa cuánto se desvía: la calidad original de una tabla personalizada
+     no se puede recuperar con certeza porque JPEG no guarda el valor del control del codificador. */
   function estimarCalidadJPEG(tabla, estandar) {
     if (!tabla || tabla.length !== 64) return null;
-    if (tabla.every(v => v === 1)) return 100;
+    if (tabla.every(v => v === 1)) return { calidad: 100, desviacionMedia: 0, exacta: true };
     const base = ZIGZAG.map(i => estandar[i]);
     let mejorQ = 1;
     let mejorDif = Infinity;
@@ -82,7 +83,11 @@
       if (dif < mejorDif) { mejorDif = dif; mejorQ = q; }
       if (dif === 0) break;
     }
-    return mejorQ;
+    return {
+      calidad: mejorQ,
+      desviacionMedia: mejorDif / tabla.length,
+      exacta: mejorDif === 0
+    };
   }
 
   function nombreSubmuestreo(h, v) {
@@ -189,9 +194,21 @@
     if (!sinPerdida) {
       const qL = estimarCalidadJPEG(tablasQ[0], TABLA_LUMINANCIA_ESTANDAR);
       const qC = estimarCalidadJPEG(tablasQ[1], TABLA_CROMINANCIA_ESTANDAR);
-      if (qL !== null) valores.quality = qL;
-      if (qL !== null) filas.push(['Calidad estimada (quality)', `≈ ${qL} / 100 (luminancia, asumiendo tablas estándar de libjpeg)`]);
-      if (qC !== null && sof.componentes >= 3) filas.push(['Calidad estimada del color', `≈ ${qC} / 100 (crominancia)`]);
+      if (qL !== null) {
+        valores.quality = qL.calidad; // se mantiene numérico para que js/reducir.js pueda reutilizarlo
+        valores.qualityTablaEstandarExacta = qL.exacta;
+        valores.qualityDesviacionMedia = qL.desviacionMedia;
+        const detalle = qL.exacta
+          ? 'coincidencia exacta con la tabla estándar'
+          : `tabla no estándar o de otro codificador; calidad libjpeg equivalente más cercana (desviación media ${qL.desviacionMedia.toFixed(2)} por coeficiente)`;
+        filas.push(['Calidad estimada (quality)', `≈ ${qL.calidad} / 100 (luminancia; ${detalle})`]);
+      }
+      if (qC !== null && sof.componentes >= 3) {
+        const detalle = qC.exacta
+          ? 'coincidencia exacta con la tabla estándar'
+          : `coincidencia aproximada (desviación media ${qC.desviacionMedia.toFixed(2)} por coeficiente)`;
+        filas.push(['Calidad estimada del color', `≈ ${qC.calidad} / 100 (crominancia; ${detalle})`]);
+      }
     }
     filas.push(['Precisión', `${sof.precision} bits`]);
     if (reinicio) filas.push(['Intervalo de reinicio', `cada ${reinicio} bloques`]);
@@ -268,15 +285,22 @@
     const almacenado = ((cabeceraZ[2] >> 1) & 3) === 0;
     const nivel = almacenado
       ? 'Nivel 0 (sin comprimir, bloques almacenados)'
-      : ['Nivel 1 (más rápido)', 'Niveles 2–5 (rápido)', 'Nivel 6 (por defecto)', 'Niveles 7–9 (máximo)'][flevel];
+      : [
+        'FLEVEL 0: algoritmo más rápido (suele corresponder al nivel 1)',
+        'FLEVEL 1: algoritmo rápido (suele corresponder a los niveles 2–5)',
+        'FLEVEL 2: compresión predeterminada (suele corresponder al nivel 6)',
+        'FLEVEL 3: máxima compresión (suele corresponder a los niveles 7–9)'
+      ][flevel];
 
-    // el archivo solo guarda 4 rangos de nivel: se toma un valor representativo de cada uno
+    // ZLIB solo guarda cuatro categorías FLEVEL; el nivel 0–9 exacto no se puede recuperar.
+    // `nivel` conserva un representante para reutilizarlo al reducir/recomprimir la imagen.
     const valores = {
       nivel: almacenado ? 0 : [1, 3, 6, 9][flevel],
+      nivelIndicadorZlib: almacenado ? null : flevel,
       entrelazado: !!ihdr.entrelazado
     };
     const filas = [
-      ['Nivel de compresión (compression level, indicativo)', nivel],
+      ['Nivel de compresión (indicador ZLIB; nivel exacto no recuperable)', nivel],
       ['Entrelazado (interlace)', ihdr.entrelazado ? 'Activado (Adam7)' : 'Desactivado']
     ];
 
@@ -373,11 +397,37 @@
     return r;
   }
 
+  function indiceDesdeCalidadWebP(calidad) {
+    // Reproduce QualityToCompression() y el truncamiento de VP8SetSegmentParams() de libwebp.
+    const c = calidad / 100;
+    const compresion = c < 0.75 ? c * (2 / 3) : 2 * c - 1;
+    return Math.max(0, Math.min(127, Math.floor(127 * (1 - Math.cbrt(compresion)))));
+  }
+
   function calidadDesdeIndice(qi) {
-    // inversa de la relación que usa libwebp entre calidad e índice de cuantización
-    const lineal = Math.pow(1 - qi / 127, 3);
-    const c = lineal < 0.5 ? lineal * 1.5 : (lineal + 1) / 2;
-    return Math.max(0, Math.min(100, Math.round(c * 100)));
+    // El índice es entero: varias calidades del control (0–100) pueden producir el mismo qi.
+    // Devolvemos el rango compatible en vez de fingir que siempre puede recuperarse un único valor.
+    const posibles = [];
+    for (let calidad = 0; calidad <= 100; calidad++) {
+      if (indiceDesdeCalidadWebP(calidad) === qi) posibles.push(calidad);
+    }
+    if (posibles.length > 0) {
+      const minimo = posibles[0];
+      const maximo = posibles[posibles.length - 1];
+      return {
+        valor: Math.round((minimo + maximo) / 2),
+        minimo,
+        maximo
+      };
+    }
+
+    // Fallback para índices producidos por otro codificador o por una calidad no entera.
+    // El +0.5 compensa aproximadamente el truncamiento del índice entero.
+    const c = Math.max(0, 1 - (qi + 0.5) / 127);
+    const lineal = Math.pow(c, 3);
+    const calidad = Math.max(0, Math.min(100,
+      Math.round((lineal < 0.5 ? lineal * 1.5 : (lineal + 1) / 2) * 100)));
+    return { valor: calidad, minimo: calidad, maximo: calidad };
   }
 
   function analizarWebP(b) {
@@ -425,16 +475,23 @@
     if (tipos.size === 1) valores.lossless = tipos.has('lossless');
 
     if (vp8) {
-      let qi = vp8.yac;
+      const qi = vp8.yac;
       let rango = null;
       if (vp8.absoluto && vp8.cuantSegmentos.length === 4) {
         const qs = vp8.cuantSegmentos;
-        qi = Math.round(qs.reduce((a, v) => a + v, 0) / 4);
         rango = [Math.min(...qs), Math.max(...qs)];
       }
-      valores.quality = calidadDesdeIndice(qi);
+      const estimacion = calidadDesdeIndice(qi);
+      valores.quality = estimacion.valor; // valor representativo compatible con el índice
+      valores.qualityRango = [estimacion.minimo, estimacion.maximo];
       if (!vp8.segmentacion || (rango && rango[0] === rango[1])) valores.sns_strength = 0;
-      filas.push(['Calidad estimada (quality)', `≈ ${calidadDesdeIndice(qi)} / 100 (a partir del índice de cuantización ${qi} de 127)`]);
+      const calidadTexto = estimacion.minimo === estimacion.maximo
+        ? `${estimacion.minimo}`
+        : `${estimacion.minimo}–${estimacion.maximo} (el índice no permite distinguir entre esos valores)`;
+      const notaSegmentacion = vp8.segmentacion
+        ? '; el cuantizador base es solo indicativo cuando hay varios segmentos'
+        : '';
+      filas.push(['Calidad estimada (quality)', `≈ ${calidadTexto} / 100 (mapeo estándar de libwebp; índice de cuantización ${qi} de 127${notaSegmentacion})`]);
       let textoSegmentos;
       if (!vp8.segmentacion) textoSegmentos = 'Desactivados';
       else if (!rango) textoSegmentos = 'Activados';
